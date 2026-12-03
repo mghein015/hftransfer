@@ -8,38 +8,58 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Check out repository
-      uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.10'
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
 
-    - name: Install dependencies
-      run: |
-        pip install python-multipart fastapi uvicorn httpx supabase huggingface_hub hf_transfer google-auth-oauthlib google-api-python-client requests py7zr rarfile
+      - name: Install system tools (rclone + unrar)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unrar
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone version
 
-    - name: Start FastAPI server and Local Tunnel
-      env:
-        HF_HUB_ENABLE_HF_TRANSFER: "1"
-        HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        HF_REPO_ID: ${{ secrets.HF_REPO_ID }}
-        SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-        SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-        GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
-        GDRIVE_OAUTH_CLIENT_ID: ${{ secrets.GDRIVE_OAUTH_CLIENT_ID }}
-        GDRIVE_OAUTH_CLIENT_SECRET: ${{ secrets.GDRIVE_OAUTH_CLIENT_SECRET }}
-      run: |
-        # 1. Start the FastAPI app in the background
-        python app.py &
-        
-        # 2. Wait a few seconds for Uvicorn to initialize
-        sleep 5
-        
-        # 3. Use npx to launch localtunnel without installing it globally
-        echo "=== YOUR PUBLIC FASTAPI URL WILL APPEAR BELOW ==="
-        npx localtunnel --port 7860 &
-        
-        # 4. Keep the runner alive for exactly 6 hours (21600 seconds)
-        sleep 21600
+      - name: Install Python dependencies
+        run: |
+          pip install --no-cache-dir python-multipart fastapi uvicorn httpx supabase huggingface_hub hf_transfer google-auth-oauthlib google-api-python-client requests py7zr rarfile
+
+      - name: Start FastAPI server and Local Tunnel
+        env:
+          HF_HUB_ENABLE_HF_TRANSFER: "1"
+          GDRIVE_MAX_WORKERS: "4"
+          RCLONE_CHUNK_SIZE: "128M"
+          RCLONE_BUFFER_SIZE: "32M"
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: ${{ secrets.HF_REPO_ID }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
+          GDRIVE_OAUTH_CLIENT_ID: ${{ secrets.GDRIVE_OAUTH_CLIENT_ID }}
+          GDRIVE_OAUTH_CLIENT_SECRET: ${{ secrets.GDRIVE_OAUTH_CLIENT_SECRET }}
+        run: |
+          # 1. Start the FastAPI app in the background
+          python app.py &
+          APP_PID=$!
+
+          # 2. Wait for Uvicorn to initialize and verify it did not crash
+          sleep 5
+          if ! kill -0 $APP_PID 2>/dev/null; then
+            echo "ERROR: app.py crashed on startup."
+            exit 1
+          fi
+
+          # 3. Launch localtunnel with -y so npx does not hang waiting for confirmation
+          echo "=== YOUR PUBLIC FASTAPI URL WILL APPEAR BELOW ==="
+          npx -y localtunnel --port 7860 &
+
+          # Optional: Cloudflare Quick Tunnel (uncomment if localtunnel drops or shows password page)
+          # curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          # chmod +x /tmp/cloudflared
+          # /tmp/cloudflared tunnel --url http://localhost:7860 &
+
+          # 4. Keep runner alive just under GitHub's 6-hour (21600s) hard job limit
+          sleep 20500
