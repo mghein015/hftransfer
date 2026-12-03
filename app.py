@@ -1,7 +1,7 @@
 import os
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
 
-import re, shutil, tempfile, uuid, zipfile, asyncio, urllib.parse, time, requests, mimetypes, json, fnmatch, threading
+import datetime, re, shutil, subprocess, tempfile, uuid, zipfile, asyncio, urllib.parse, time, requests, mimetypes, json, fnmatch, threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager
 from typing import List, Optional
@@ -39,11 +39,16 @@ GDRIVE_OAUTH_CLIENT_SECRET = os.environ.get("GDRIVE_OAUTH_CLIENT_SECRET", "")
 GDRIVE_OAUTH_REDIRECT_URI  = os.environ.get("GDRIVE_OAUTH_REDIRECT_URI", "http://localhost")
 
 MAX_CONCURRENT_JOBS = 5
-GDRIVE_MAX_WORKERS  = 4
+GDRIVE_MAX_WORKERS  = int(os.environ.get("GDRIVE_MAX_WORKERS", "4"))
+RCLONE_BIN          = shutil.which("rclone")
+RCLONE_CHUNK_SIZE   = os.environ.get("RCLONE_CHUNK_SIZE", "128M")
+RCLONE_BUFFER_SIZE  = os.environ.get("RCLONE_BUFFER_SIZE", "32M")
+
 CHUNK_1MB   = 1 << 20
 CHUNK_8MB   = 8 << 20
 CHUNK_16MB  = 16 << 20
 CHUNK_50MB  = 50 << 20
+CHUNK_64MB  = 64 << 20
 BATCH_OPS   = 90
 
 sb_url, sb_key = os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_SERVICE_KEY")
@@ -91,15 +96,13 @@ async def _sb_query(fn, retries=3):
 
 # ─── GDRIVE HELPERS ──────────────────────────────────────────────────────────
 
-def _get_gdrive_service(
+def _get_gdrive_credentials(
     sa_json: Optional[str] = None,
     oauth_refresh_token: Optional[str] = None,
     client_id: Optional[str] = None,
     client_secret: Optional[str] = None,
 ):
-    """
-    Build an authenticated Drive v3 service.
-    """
+    """Build and refresh Google Drive credentials (OAuth2 or Service Account)."""
     if oauth_refresh_token:
         cid = client_id or GDRIVE_OAUTH_CLIENT_ID
         csec = client_secret or GDRIVE_OAUTH_CLIENT_SECRET
@@ -117,7 +120,7 @@ def _get_gdrive_service(
             scopes=GDRIVE_SCOPES,
         )
         creds.refresh(GoogleAuthRequest())
-        return gdrive_build("drive", "v3", credentials=creds, cache_discovery=False)
+        return creds, "oauth"
 
     raw = sa_json or GDRIVE_SA_JSON
     if not raw:
@@ -132,7 +135,33 @@ def _get_gdrive_service(
         info = json.loads(raw)
 
     creds = gsa.Credentials.from_service_account_info(info, scopes=GDRIVE_SCOPES)
+    return creds, "sa"
+
+
+def _get_gdrive_service(
+    sa_json: Optional[str] = None,
+    oauth_refresh_token: Optional[str] = None,
+    client_id: Optional[str] = None,
+    client_secret: Optional[str] = None,
+    creds=None,
+):
+    """Build an authenticated Drive v3 service."""
+    if creds is None:
+        creds, _ = _get_gdrive_credentials(
+            sa_json=sa_json,
+            oauth_refresh_token=oauth_refresh_token,
+            client_id=client_id,
+            client_secret=client_secret,
+        )
     return gdrive_build("drive", "v3", credentials=creds, cache_discovery=False)
+
+
+def _format_rclone_expiry(expiry) -> str:
+    if not expiry:
+        return "2000-01-01T00:00:00Z"
+    if expiry.tzinfo is not None:
+        expiry = expiry.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return expiry.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _build_gdrive_auth_url(
@@ -251,6 +280,96 @@ def _gdrive_resolve_parent(
     return current, filename
 
 
+def _gdrive_upload_file_rclone(
+    local_path: str,
+    filename: str,
+    parent_id: str,
+    tmp_dir: str,
+    *,
+    overwrite: bool = False,
+    existing_id: Optional[str] = None,
+    oauth_token_json: Optional[str] = None,
+    client_id: Optional[str] = None,
+    client_secret: Optional[str] = None,
+    sa_file_path: Optional[str] = None,
+    cancel_check=None,
+) -> str:
+    """
+    Upload one file at maximum speed using compiled rclone (HTTP/2 + 128 MB chunks,
+    no Python GIL bottleneck). Supports mid-upload cancellation polling.
+    """
+    rclone_bin = RCLONE_BIN or shutil.which("rclone")
+    if not rclone_bin:
+        raise RuntimeError("rclone binary not found")
+
+    env = os.environ.copy()
+    env["RCLONE_CONFIG_GDFAST_TYPE"] = "drive"
+    env["RCLONE_CONFIG_GDFAST_SCOPE"] = "drive"
+    env["RCLONE_CONFIG_GDFAST_ROOT_FOLDER_ID"] = parent_id
+
+    if oauth_token_json:
+        env["RCLONE_CONFIG_GDFAST_CLIENT_ID"] = client_id or GDRIVE_OAUTH_CLIENT_ID
+        env["RCLONE_CONFIG_GDFAST_CLIENT_SECRET"] = client_secret or GDRIVE_OAUTH_CLIENT_SECRET
+        env["RCLONE_CONFIG_GDFAST_TOKEN"] = oauth_token_json
+    elif sa_file_path:
+        env["RCLONE_CONFIG_GDFAST_SERVICE_ACCOUNT_FILE"] = sa_file_path
+    else:
+        raise ValueError("Missing credentials for rclone upload")
+
+    cmd = [
+        rclone_bin, "copyto",
+        local_path, f"GDFAST:{filename.lstrip('/')}",
+        "--config", os.devnull,
+        "--drive-chunk-size", RCLONE_CHUNK_SIZE,
+        "--buffer-size", RCLONE_BUFFER_SIZE,
+        "--low-level-retries", "10",
+        "--retries", "5",
+        "--no-traverse",
+        "--log-level", "ERROR",
+    ]
+    if existing_id and overwrite:
+        cmd.append("--ignore-times")
+    elif not existing_id:
+        cmd.append("--no-check-dest")
+
+    err_log = os.path.join(tmp_dir, f"_rclone_err_{uuid.uuid4().hex[:8]}.log")
+    try:
+        with open(err_log, "w", encoding="utf-8") as err_f:
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=err_f,
+            )
+            while proc.poll() is None:
+                if cancel_check:
+                    try:
+                        cancel_check()
+                    except Exception:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        raise
+                time.sleep(0.5)
+
+        if proc.returncode != 0:
+            err_msg = ""
+            if os.path.exists(err_log):
+                with open(err_log, "r", encoding="utf-8", errors="replace") as f:
+                    err_msg = f.read().strip()
+            raise RuntimeError(f"rclone exit {proc.returncode}: {err_msg}")
+    finally:
+        if os.path.exists(err_log):
+            try:
+                os.remove(err_log)
+            except OSError:
+                pass
+
+    return existing_id or "rclone_uploaded"
+
+
 def _gdrive_upload_file_resumable(
     service,
     local_path: str,
@@ -258,39 +377,60 @@ def _gdrive_upload_file_resumable(
     parent_id: str,
     overwrite: bool = False,
     existing_id: Optional[str] = None,
+    cancel_check=None,
 ) -> str:
     """
-    Upload one file using a single-stream resumable upload (chunksize=-1).
-    Using chunksize=-1 streams the entire file in one continuous HTTP PUT
-    instead of stopping every N megabytes for a 308 Resume Incomplete round-trip,
-    maximizing throughput on high-bandwidth servers like GitHub Actions.
+    Fallback chunked resumable upload via googleapiclient (64 MB chunks) when
+    rclone is unavailable. Handles 0-byte files safely and checks cancellation
+    between chunks.
     """
     mime, _ = mimetypes.guess_type(local_path)
     mime = mime or "application/octet-stream"
+    file_size = os.path.getsize(local_path)
+
+    if existing_id and not overwrite:
+        return existing_id
+
+    if file_size == 0:
+        media = GDriveMediaFileUpload(local_path, mimetype=mime, resumable=False)
+        if existing_id:
+            file = service.files().update(
+                fileId=existing_id, media_body=media, fields="id",
+                supportsAllDrives=True,
+            ).execute(num_retries=5)
+        else:
+            meta = {"name": filename, "parents": [parent_id]}
+            file = service.files().create(
+                body=meta, media_body=media, fields="id",
+                supportsAllDrives=True,
+            ).execute(num_retries=5)
+        return file["id"]
 
     media = GDriveMediaFileUpload(
         local_path, mimetype=mime,
-        resumable=True, chunksize=-1,
+        resumable=True, chunksize=CHUNK_64MB,
     )
 
     if existing_id:
-        if overwrite:
-            file = service.files().update(
-                fileId=existing_id,
-                media_body=media,
-                fields="id",
-                supportsAllDrives=True,
-            ).execute(num_retries=5)
-            return file["id"]
-        else:
-            return existing_id
+        request = service.files().update(
+            fileId=existing_id,
+            media_body=media,
+            fields="id",
+            supportsAllDrives=True,
+        )
+    else:
+        meta = {"name": filename, "parents": [parent_id]}
+        request = service.files().create(
+            body=meta, media_body=media, fields="id",
+            supportsAllDrives=True,
+        )
 
-    meta = {"name": filename, "parents": [parent_id]}
-    file = service.files().create(
-        body=meta, media_body=media, fields="id",
-        supportsAllDrives=True,
-    ).execute(num_retries=5)
-    return file["id"]
+    response = None
+    while response is None:
+        if cancel_check:
+            cancel_check()
+        _, response = request.next_chunk(num_retries=5)
+    return response["id"]
 
 
 # ─── MODELS ───
@@ -343,6 +483,7 @@ async def lifespan(_app: FastAPI):
         except Exception as e:
             print(f"Orphan reset failed: {e}")
 
+    print(f"Startup: rclone={'enabled (' + RCLONE_BIN + ')' if RCLONE_BIN else 'not found (using Python fallback)'}, workers={GDRIVE_MAX_WORKERS}, chunk={RCLONE_CHUNK_SIZE}")
     worker = asyncio.create_task(worker_loop())
     yield
     worker.cancel()
@@ -778,26 +919,28 @@ class HFManager:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    # ─── GDRIVE TRANSFER (Optimized Parallel Option B) ────────────────────────
+    # ─── GDRIVE TRANSFER (Optimized Parallel Option B + rclone engine) ────────
 
     def transfer_to_gdrive_sync(self, job_id: Optional[str], req: "GDriveTransferRequest") -> dict:
         """
-        Transfer HF repo/bucket → Google Drive with parallel workers while keeping
-        Option B disk-cleanup guarantees.
+        Transfer HF repo/bucket → Google Drive with parallel workers, rclone
+        high-speed upload engine (HTTP/2 + 128 MB chunks), automatic Python
+        fallback, and Option B immediate disk cleanup.
         """
         self._db(job_id, status="initializing", progress=2)
 
-        def _build_service():
-            return _get_gdrive_service(
-                sa_json=req.sa_json,
-                oauth_refresh_token=getattr(req, "oauth_refresh_token", None),
-                client_id=getattr(req, "oauth_client_id", None),
-                client_secret=getattr(req, "oauth_client_secret", None),
-            )
+        oauth_refresh_token = getattr(req, "oauth_refresh_token", None)
+        oauth_client_id     = getattr(req, "oauth_client_id", None) or GDRIVE_OAUTH_CLIENT_ID
+        oauth_client_secret = getattr(req, "oauth_client_secret", None) or GDRIVE_OAUTH_CLIENT_SECRET
 
         # ── 1. Verify GDrive Credentials upfront ────────────────────────────
         try:
-            _ = _build_service()
+            shared_creds, auth_mode = _get_gdrive_credentials(
+                sa_json=req.sa_json,
+                oauth_refresh_token=oauth_refresh_token,
+                client_id=oauth_client_id,
+                client_secret=oauth_client_secret,
+            )
         except Exception as e:
             raise Exception(f"GDrive auth failed: {e}")
 
@@ -831,15 +974,49 @@ class HFManager:
         errors: List[dict] = []
         tmp_dir = tempfile.mkdtemp()
 
+        # Prepare SA file for rclone if using Service Account
+        sa_file_path = None
+        if auth_mode == "sa":
+            raw_sa = req.sa_json or GDRIVE_SA_JSON
+            if raw_sa.strip().endswith(".json") and os.path.exists(raw_sa.strip()):
+                sa_file_path = raw_sa.strip()
+            else:
+                sa_file_path = os.path.join(tmp_dir, "_sa.json")
+                with open(sa_file_path, "w", encoding="utf-8") as sf:
+                    sf.write(raw_sa)
+
+        use_rclone = bool(RCLONE_BIN or shutil.which("rclone"))
+
         # Thread-safe caches, locks, and throttled DB state
         folder_cache = {}
         files_in_folder_cache = {}
         meta_lock = threading.Lock()
+        cred_lock = threading.Lock()
         stats_lock = threading.Lock()
         thread_local = threading.local()
 
         cancel_state = {"cancelled": False, "last_check": 0.0}
         last_db_update = [0.0]
+
+        def _get_fresh_oauth_token_json() -> Optional[str]:
+            if auth_mode != "oauth":
+                return None
+            with cred_lock:
+                needs_refresh = not shared_creds.token or shared_creds.expired
+                if not needs_refresh and shared_creds.expiry:
+                    exp = shared_creds.expiry
+                    if exp.tzinfo is not None:
+                        exp = exp.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+                    if (exp - datetime.datetime.utcnow()).total_seconds() < 300:
+                        needs_refresh = True
+                if needs_refresh:
+                    shared_creds.refresh(GoogleAuthRequest())
+                return json.dumps({
+                    "access_token": shared_creds.token,
+                    "token_type": "Bearer",
+                    "refresh_token": oauth_refresh_token,
+                    "expiry": _format_rclone_expiry(shared_creds.expiry),
+                })
 
         def _check_cancelled_throttled():
             if not supabase or not job_id:
@@ -863,7 +1040,12 @@ class HFManager:
 
         def get_thread_service():
             if not hasattr(thread_local, "service"):
-                thread_local.service = _build_service()
+                thread_local.service = _get_gdrive_service(
+                    sa_json=req.sa_json,
+                    oauth_refresh_token=oauth_refresh_token,
+                    client_id=oauth_client_id,
+                    client_secret=oauth_client_secret,
+                )
             return thread_local.service
 
         def get_thread_fs() -> HfFileSystem:
@@ -915,8 +1097,8 @@ class HFManager:
                 if req.repo_type == "bucket":
                     t_fs = get_thread_fs()
                     local_path = os.path.join(tmp_dir, f"_dl_{uuid.uuid4().hex[:8]}_{os.path.basename(rel_path)}")
-                    escaped_rel = _fs_escape(rel_path)
-                    with t_fs.open(f"hf://buckets/{req.repo_id}/{escaped_rel}", "rb") as f_in:
+                    # Do NOT glob-escape paths passed to open()
+                    with t_fs.open(f"hf://buckets/{req.repo_id}/{rel_path.lstrip('/')}", "rb") as f_in:
                         with open(local_path, "wb") as f_out:
                             shutil.copyfileobj(f_in, f_out, length=CHUNK_16MB)
                 else:
@@ -938,12 +1120,35 @@ class HFManager:
 
                 _check_cancelled_throttled()
 
-                # ── Upload to Drive (single continuous stream) ──────────────
-                new_id = _gdrive_upload_file_resumable(
-                    srv, local_path, filename,
-                    parent_id, overwrite=req.overwrite,
-                    existing_id=existing_id,
-                )
+                # ── Upload to Drive (rclone fast path, Python fallback) ─────
+                new_id = None
+                if use_rclone:
+                    try:
+                        new_id = _gdrive_upload_file_rclone(
+                            local_path=local_path,
+                            filename=filename,
+                            parent_id=parent_id,
+                            tmp_dir=tmp_dir,
+                            overwrite=req.overwrite,
+                            existing_id=existing_id,
+                            oauth_token_json=_get_fresh_oauth_token_json(),
+                            client_id=oauth_client_id,
+                            client_secret=oauth_client_secret,
+                            sa_file_path=sa_file_path,
+                            cancel_check=_check_cancelled_throttled,
+                        )
+                    except Exception as rc_err:
+                        if str(rc_err) == "Job cancelled by user":
+                            raise
+                        print(f"rclone upload failed for [{rel_path}], falling back to Python API: {rc_err}")
+
+                if new_id is None:
+                    new_id = _gdrive_upload_file_resumable(
+                        srv, local_path, filename,
+                        parent_id, overwrite=req.overwrite,
+                        existing_id=existing_id,
+                        cancel_check=_check_cancelled_throttled,
+                    )
 
                 with meta_lock:
                     files_in_folder_cache[parent_id][filename] = new_id
@@ -1305,7 +1510,11 @@ async def worker_loop():
 # ─── ROUTES ───
 @app.get("/")
 def root():
-    return {"status": "ok", "message": "HF Manager API is live"}
+    return {
+        "status": "ok",
+        "message": "HF Manager API is live",
+        "rclone_enabled": bool(RCLONE_BIN or shutil.which("rclone")),
+    }
 
 @app.get("/api/list-files")
 async def api_list(repo_id: str, token: str, repo_type: str = "model"):
