@@ -1,0 +1,853 @@
+name: JSON URLs → Google Drive Transfer
+
+on:
+  workflow_dispatch:
+    inputs:
+      pikpak_json:
+        description: |
+          Export JSON containing download URLs
+          • Accepts compact JSON array, full PikPak export JSON, or gist:<raw_url>
+        required: true
+        type: string
+
+      gdrive_folder_id:
+        description: "Destination Google Drive Folder ID"
+        required: true
+        type: string
+
+      oauth_refresh_token:
+        description: "Google Drive OAuth Refresh Token (optional; uses repo OAuth client secrets)"
+        required: false
+        type: string
+
+      sa_json:
+        description: "Google Drive Service Account JSON (optional; falls back to GDRIVE_SA_JSON secret)"
+        required: false
+        type: string
+
+      overwrite:
+        description: "Overwrite existing files in Google Drive?"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+      downloader:
+        description: "Downloader (auto → aria2c)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - aria2c
+          - wget
+          - curl
+
+      use_warp:
+        description: "Route rclone Google Drive uploads through Cloudflare WARP proxy (prevents 429)"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+      job_id:
+        description: "Supabase transfer_jobs row ID for live frontend progress (auto-filled by app)"
+        required: false
+        type: string
+
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      RCLONE_UPLOAD_CUTOFF: "1000T"
+      RCLONE_CHUNK_SIZE: "256M"
+      RCLONE_BUFFER_SIZE: "32M"
+      WARP_PROXY_PORT: "40000"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Mask sensitive inputs
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/mask_inputs.py"
+          import json, os
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+              inputs = json.load(f).get("inputs", {})
+
+          for key in ("pikpak_json", "oauth_refresh_token", "sa_json"):
+              value = inputs.get(key, "")
+              if not value:
+                  continue
+              value = str(value)
+              escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::add-mask::{escaped}", flush=True)
+          EOF
+          python "$RUNNER_TEMP/mask_inputs.py"
+
+      - name: Mark job initializing
+        if: ${{ github.event.inputs.job_id != '' }}
+        env:
+          JOB_ID:               ${{ github.event.inputs.job_id }}
+          SUPABASE_URL:         ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          python - << 'EOF'
+          import json, os, urllib.request
+          url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+          key = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
+          jid = os.environ.get("JOB_ID", "").strip()
+          if url and key and jid:
+              req = urllib.request.Request(
+                  f"{url}/rest/v1/transfer_jobs?id=eq.{jid}",
+                  data=json.dumps({
+                      "status": "initializing",
+                      "progress": 2,
+                      "file_path": "Setting up GitHub runner (aria2 + rclone)…",
+                  }).encode("utf-8"),
+                  headers={
+                      "apikey": key,
+                      "Authorization": f"Bearer {key}",
+                      "Content-Type": "application/json",
+                      "Prefer": "return=minimal",
+                  },
+                  method="PATCH",
+              )
+              try:
+                  urllib.request.urlopen(req, timeout=15)
+              except Exception as exc:
+                  print(f"Supabase init update warning: {exc}")
+          EOF
+
+      - name: Install system tools (aria2 + rclone)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 wget curl gpg lsb-release
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone version
+
+      - name: Start Cloudflare WARP local SOCKS5 proxy
+        if: ${{ github.event.inputs.use_warp != 'false' }}
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+          sudo systemctl enable --now warp-svc
+          sleep 2
+
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos mode proxy
+          warp-cli --accept-tos proxy port "$WARP_PROXY_PORT"
+          warp-cli --accept-tos connect
+
+          for i in $(seq 1 15); do
+            if curl -fsS --max-time 5 -x "socks5h://127.0.0.1:${WARP_PROXY_PORT}" https://www.cloudflare.com/cdn-cgi/trace | grep -q "warp=on"; then
+              echo "Cloudflare WARP proxy active on 127.0.0.1:${WARP_PROXY_PORT}"
+              echo "RCLONE_PROXY=socks5://127.0.0.1:${WARP_PROXY_PORT}" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "::warning::Cloudflare WARP proxy did not report warp=on; continuing with direct rclone connection."
+
+      - name: Install Python dependencies
+        run: |
+          pip install --no-cache-dir google-auth google-auth-oauthlib google-api-python-client requests
+
+      - name: Parse JSON and transfer to Google Drive
+        env:
+          PIKPAK_JSON:                ${{ github.event.inputs.pikpak_json }}
+          GDRIVE_FOLDER_ID:           ${{ github.event.inputs.gdrive_folder_id }}
+          OAUTH_REFRESH_TOKEN:        ${{ github.event.inputs.oauth_refresh_token }}
+          INPUT_SA_JSON:              ${{ github.event.inputs.sa_json }}
+          OVERWRITE:                  ${{ github.event.inputs.overwrite }}
+          DOWNLOADER:                 ${{ github.event.inputs.downloader }}
+          JOB_ID:                     ${{ github.event.inputs.job_id }}
+          GDRIVE_SA_JSON:             ${{ secrets.GDRIVE_SA_JSON }}
+          GDRIVE_OAUTH_CLIENT_ID:     ${{ secrets.GDRIVE_OAUTH_CLIENT_ID }}
+          GDRIVE_OAUTH_CLIENT_SECRET: ${{ secrets.GDRIVE_OAUTH_CLIENT_SECRET }}
+          SUPABASE_URL:               ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY:       ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          cat << 'PYEOF' > "$RUNNER_TEMP/json_to_gdrive.py"
+          import datetime
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          import urllib.request
+          from urllib.parse import urlparse, unquote
+
+          import requests
+          from google.auth.transport.requests import Request as GoogleAuthRequest
+          from google.oauth2 import service_account as gsa
+          from google.oauth2.credentials import Credentials as OAuthCredentials
+          from googleapiclient.discovery import build as gdrive_build
+
+          GDRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+          RCLONE_UPLOAD_CUTOFF = os.environ.get("RCLONE_UPLOAD_CUTOFF", "1000T")
+          RCLONE_CHUNK_SIZE = os.environ.get("RCLONE_CHUNK_SIZE", "256M")
+          RCLONE_BUFFER_SIZE = os.environ.get("RCLONE_BUFFER_SIZE", "32M")
+          RCLONE_PROXY = os.environ.get("RCLONE_PROXY", "").strip()
+          MAX_COMPONENT_BYTES = 200
+          WIN_RESERVED = {
+              "CON", "PRN", "AUX", "NUL",
+              *(f"COM{i}" for i in range(1, 10)),
+              *(f"LPT{i}" for i in range(1, 10)),
+          }
+
+          class JobCancelled(Exception):
+              pass
+
+          class SupabaseReporter:
+              def __init__(self):
+                  self.url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+                  self.key = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
+                  self.job_id = os.environ.get("JOB_ID", "").strip()
+                  self.enabled = bool(self.url and self.key and self.job_id)
+                  self._last_push = 0.0
+                  self._last_cancel_check = 0.0
+                  self._headers = {
+                      "apikey": self.key,
+                      "Authorization": f"Bearer {self.key}",
+                      "Content-Type": "application/json",
+                      "Prefer": "return=minimal",
+                  }
+
+              def update(self, *, force=False, **fields):
+                  if not self.enabled:
+                      return
+                  now = time.monotonic()
+                  if not force and (now - self._last_push) < 2.0:
+                      return
+                  self._last_push = now
+                  try:
+                      requests.patch(
+                          f"{self.url}/rest/v1/transfer_jobs",
+                          params={"id": f"eq.{self.job_id}"},
+                          headers=self._headers,
+                          json=fields,
+                          timeout=10,
+                      )
+                  except Exception:
+                      pass
+
+              def check_cancelled(self, *, force=False):
+                  if not self.enabled:
+                      return
+                  now = time.monotonic()
+                  if not force and (now - self._last_cancel_check) < 5.0:
+                      return
+                  self._last_cancel_check = now
+                  try:
+                      r = requests.get(
+                          f"{self.url}/rest/v1/transfer_jobs",
+                          params={"id": f"eq.{self.job_id}", "select": "status"},
+                          headers={
+                              "apikey": self.key,
+                              "Authorization": f"Bearer {self.key}",
+                          },
+                          timeout=10,
+                      )
+                      if r.ok:
+                          rows = r.json()
+                          if rows and rows[0].get("status") == "cancelled":
+                              raise JobCancelled("Cancelled by user.")
+                  except JobCancelled:
+                      raise
+                  except Exception:
+                      pass
+
+          def safe_name(name: str) -> str:
+              clean = re.sub(r'[\/\\:\*\?"<>\|\x00-\x1f]', "_", (name or "").strip())
+              clean = clean.rstrip(" .") or "file"
+              if clean.split(".")[0].strip().upper() in WIN_RESERVED:
+                  clean = "_" + clean
+              raw = clean.encode("utf-8")
+              if len(raw) <= MAX_COMPONENT_BYTES:
+                  return clean
+              base, ext = os.path.splitext(clean)
+              if len(ext.encode("utf-8")) > 30:
+                  base, ext = clean, ""
+              digest = hashlib.sha1(raw).hexdigest()[:8]
+              budget = MAX_COMPONENT_BYTES - len(ext.encode("utf-8")) - len(digest) - 1
+              base = base.encode("utf-8")[:budget].decode("utf-8", "ignore")
+              return f"{base}_{digest}{ext}"
+
+          def format_rclone_expiry(expiry) -> str:
+              if not expiry:
+                  return "2000-01-01T00:00:00Z"
+              if expiry.tzinfo is not None:
+                  expiry = expiry.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+              return expiry.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          def load_entries(raw: str):
+              raw = raw.strip()
+              if not raw:
+                  raise RuntimeError("pikpak_json input is empty.")
+              if raw.startswith("gist:"):
+                  gist_url = raw[5:].strip()
+                  if not gist_url.startswith("https://gist.githubusercontent.com/"):
+                      raise RuntimeError("Invalid gist URL for pikpak_json.")
+                  print("Fetching JSON payload from Gist...", flush=True)
+                  req = urllib.request.Request(gist_url, headers={"User-Agent": "gdrive-json-workflow"})
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      raw = resp.read().decode("utf-8", "replace")
+
+              data = json.loads(raw)
+
+              def extract_items(obj):
+                  if isinstance(obj, list):
+                      return [x for x in obj if isinstance(x, dict)]
+                  if isinstance(obj, dict):
+                      if isinstance(obj.get("files"), list) and obj["files"]:
+                          return [x for x in obj["files"] if isinstance(x, dict)]
+                      if isinstance(obj.get("tree"), list):
+                          found = []
+                          def walk(nodes, parent_path=""):
+                              for node in nodes:
+                                  if not isinstance(node, dict):
+                                      continue
+                                  n_path = (node.get("path") or "").replace("\\", "/").strip("/")
+                                  n_name = node.get("name") or ""
+                                  if node.get("kind") == "folder" or isinstance(node.get("children"), list):
+                                      next_parent = n_path or (f"{parent_path}/{n_name}".strip("/") if n_name else parent_path)
+                                      walk(node.get("children") or [], next_parent)
+                                  elif node.get("download_url") or node.get("url"):
+                                      item = dict(node)
+                                      if not item.get("relative_path") and not item.get("path"):
+                                          item["relative_path"] = f"{parent_path}/{n_name}".strip("/")
+                                      found.append(item)
+                          walk(obj["tree"])
+                          return found
+                  return []
+
+              entries = []
+              for item in extract_items(data):
+                  url = (item.get("download_url") or item.get("url") or "").strip()
+                  if not url:
+                      continue
+                  masked = url.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::add-mask::{masked}", flush=True)
+
+                  rel = (item.get("relative_path") or item.get("path") or "").strip().replace("\\", "/")
+                  if not rel:
+                      folder_part = (item.get("folder_path") or "").strip().replace("\\", "/").strip("/")
+                      name_part = (item.get("name") or "").strip()
+                      if not name_part:
+                          decoded = unquote(urlparse(url).path)
+                          name_part = os.path.basename(decoded) or f"file_{len(entries)+1}"
+                      rel = f"{folder_part}/{name_part}" if folder_part else name_part
+
+                  parts = [safe_name(p) for p in rel.strip("/").split("/") if p and p not in (".", "..")]
+                  if not parts:
+                      parts = [safe_name(f"file_{len(entries)+1}")]
+
+                  entries.append({
+                      "rel_path": "/".join(parts),
+                      "folders": parts[:-1],
+                      "name": parts[-1],
+                      "url": url,
+                      "source_size": item.get("size"),
+                  })
+              return entries
+
+          def get_gdrive_auth(tmp_dir: str):
+              oauth_refresh = os.environ.get("OAUTH_REFRESH_TOKEN", "").strip()
+              client_id = os.environ.get("GDRIVE_OAUTH_CLIENT_ID", "").strip()
+              client_secret = os.environ.get("GDRIVE_OAUTH_CLIENT_SECRET", "").strip()
+              sa_raw = os.environ.get("INPUT_SA_JSON", "").strip() or os.environ.get("GDRIVE_SA_JSON", "").strip()
+
+              if oauth_refresh:
+                  if not client_id or not client_secret:
+                      raise RuntimeError(
+                          "OAuth refresh token provided, but GDRIVE_OAUTH_CLIENT_ID / "
+                          "GDRIVE_OAUTH_CLIENT_SECRET repo secrets are missing."
+                      )
+                  creds = OAuthCredentials(
+                      token=None,
+                      refresh_token=oauth_refresh,
+                      token_uri="https://oauth2.googleapis.com/token",
+                      client_id=client_id,
+                      client_secret=client_secret,
+                      scopes=GDRIVE_SCOPES,
+                  )
+                  creds.refresh(GoogleAuthRequest())
+                  service = gdrive_build("drive", "v3", credentials=creds, cache_discovery=False)
+                  return {
+                      "mode": "oauth",
+                      "creds": creds,
+                      "service": service,
+                      "client_id": client_id,
+                      "client_secret": client_secret,
+                      "refresh_token": oauth_refresh,
+                      "sa_file": None,
+                  }
+
+              if sa_raw:
+                  info = json.loads(sa_raw)
+                  creds = gsa.Credentials.from_service_account_info(info, scopes=GDRIVE_SCOPES)
+                  service = gdrive_build("drive", "v3", credentials=creds, cache_discovery=False)
+                  sa_file = os.path.join(tmp_dir, "sa_key.json")
+                  with open(sa_file, "w", encoding="utf-8") as f:
+                      json.dump(info, f)
+                  return {
+                      "mode": "sa",
+                      "creds": creds,
+                      "service": service,
+                      "client_id": None,
+                      "client_secret": None,
+                      "refresh_token": None,
+                      "sa_file": sa_file,
+                  }
+
+              raise RuntimeError(
+                  "No Google Drive credentials provided. Select an OAuth or Service Account in "
+                  "the GDrive tab, or set the GDRIVE_SA_JSON repository secret."
+              )
+
+          def fresh_rclone_token_json(auth: dict):
+              if auth["mode"] != "oauth":
+                  return None
+              creds = auth["creds"]
+              if not creds.valid or creds.expired:
+                  creds.refresh(GoogleAuthRequest())
+              return json.dumps({
+                  "access_token": creds.token,
+                  "token_type": "Bearer",
+                  "refresh_token": auth["refresh_token"],
+                  "expiry": format_rclone_expiry(creds.expiry),
+              })
+
+          def escape_q(val: str) -> str:
+              return val.replace("\\", "\\\\").replace("'", "\\'")
+
+          def ensure_folder(service, name: str, parent_id: str) -> str:
+              q = (
+                  f"name='{escape_q(name)}' and '{parent_id}' in parents "
+                  f"and mimeType='application/vnd.google-apps.folder' and trashed=false"
+              )
+              res = service.files().list(
+                  q=q, fields="files(id)", pageSize=1,
+                  supportsAllDrives=True, includeItemsFromAllDrives=True,
+              ).execute(num_retries=5)
+              if res.get("files"):
+                  return res["files"][0]["id"]
+              meta = {
+                  "name": name,
+                  "mimeType": "application/vnd.google-apps.folder",
+                  "parents": [parent_id],
+              }
+              return service.files().create(
+                  body=meta, fields="id", supportsAllDrives=True,
+              ).execute(num_retries=5)["id"]
+
+          def resolve_parent(service, folders, root_id: str, cache: dict) -> str:
+              current = root_id
+              prefix = ""
+              for part in folders:
+                  prefix = f"{prefix}/{part}" if prefix else part
+                  key = (root_id, prefix)
+                  if key in cache:
+                      current = cache[key]
+                  else:
+                      current = ensure_folder(service, part, current)
+                      cache[key] = current
+              return current
+
+          def list_folder_files(service, parent_id: str, cache: dict) -> dict:
+              if parent_id in cache:
+                  return cache[parent_id]
+              existing = {}
+              page_token = None
+              q = f"'{parent_id}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed=false"
+              while True:
+                  res = service.files().list(
+                      q=q, fields="nextPageToken, files(id, name)",
+                      pageSize=1000, pageToken=page_token,
+                      supportsAllDrives=True, includeItemsFromAllDrives=True,
+                  ).execute(num_retries=5)
+                  for f in res.get("files", []):
+                      existing[f["name"]] = f["id"]
+                  page_token = res.get("nextPageToken")
+                  if not page_token:
+                      break
+              cache[parent_id] = existing
+              return existing
+
+          def calc_overall_pct(idx: int, total: int, stage: str, stage_pct: int) -> int:
+              # Each file spans (100 / total)%, split 50% download + 50% upload.
+              # Reserve 2..98% during transfer so 100% is only reached when complete.
+              base = ((idx - 1) / max(total, 1)) * 100.0
+              span = 100.0 / max(total, 1)
+              clamped = max(0, min(100, stage_pct))
+              if stage == "downloading":
+                  pct = base + span * 0.5 * (clamped / 100.0)
+              else:
+                  pct = base + span * (0.5 + 0.5 * (clamped / 100.0))
+              return max(2, min(99, int(round(pct))))
+
+          def run_download_with_progress(
+              dl_choice: str, url: str, save_dir: str, filename: str,
+              idx: int, total: int, reporter: SupabaseReporter,
+          ):
+              resolved = shutil.which(dl_choice)
+              if not resolved:
+                  raise RuntimeError(f"Downloader '{dl_choice}' not found in PATH.")
+              is_pikpak = "mypikpak.com" in url.lower()
+
+              if dl_choice == "aria2c":
+                  cmd = [
+                      resolved,
+                      f"--dir={save_dir}",
+                      f"--out={filename}",
+                      "--max-connection-per-server=16",
+                      "--split=16",
+                      "--min-split-size=1M",
+                      "--file-allocation=none",
+                      "--auto-file-renaming=false",
+                      "--allow-overwrite=true",
+                      "--user-agent=Mozilla/5.0",
+                      "--console-log-level=notice",
+                      "--summary-interval=3",
+                  ]
+                  if is_pikpak:
+                      cmd.append("--header=Referer: https://mypikpak.com")
+                  cmd.append(url)
+              elif dl_choice == "wget":
+                  cmd = [
+                      resolved, "--progress=dot:mega", "--user-agent=Mozilla/5.0",
+                  ]
+                  if is_pikpak:
+                      cmd.append("--header=Referer: https://mypikpak.com")
+                  cmd.extend(["-O", os.path.join(save_dir, filename), url])
+              else:
+                  cmd = [resolved, "--fail", "-L", "-#", "-A", "Mozilla/5.0"]
+                  if is_pikpak:
+                      cmd.extend(["-H", "Referer: https://mypikpak.com"])
+                  cmd.extend(["-o", os.path.join(save_dir, filename), url])
+
+              pct_re = re.compile(r"\((\d{1,3})%\)|(\d{1,3})%")
+              speed_re = re.compile(r"DL:([0-9.]+[A-Za-z/]+)")
+
+              reporter.update(
+                  force=True,
+                  status="downloading",
+                  progress=calc_overall_pct(idx, total, "downloading", 0),
+                  file_path=f"[{idx}/{total}] Downloading {filename} (0%)",
+              )
+
+              proc = subprocess.Popen(
+                  cmd,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+                  errors="replace",
+                  bufsize=1,
+              )
+              try:
+                  assert proc.stdout is not None
+                  for raw_line in proc.stdout:
+                      line = raw_line.strip()
+                      if line:
+                          print(line, flush=True)
+                      reporter.check_cancelled()
+                      m_pct = pct_re.search(line)
+                      if m_pct:
+                          pct = int(m_pct.group(1) or m_pct.group(2))
+                          m_spd = speed_re.search(line)
+                          spd = f" · {m_spd.group(1)}/s" if m_spd else ""
+                          reporter.update(
+                              status="downloading",
+                              progress=calc_overall_pct(idx, total, "downloading", pct),
+                              file_path=f"[{idx}/{total}] Downloading {filename} ({pct}%{spd})",
+                          )
+                  ret = proc.wait()
+              except JobCancelled:
+                  proc.terminate()
+                  try:
+                      proc.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                  raise
+
+              if ret != 0:
+                  raise RuntimeError(f"{dl_choice} failed (exit {ret})")
+
+          def upload_rclone_with_progress(
+              local_path: str, filename: str, parent_id: str, auth: dict,
+              overwrite: bool, existing_id, idx: int, total: int, reporter: SupabaseReporter,
+          ):
+              rclone_bin = shutil.which("rclone")
+              if not rclone_bin:
+                  raise RuntimeError("rclone binary not found.")
+              env = os.environ.copy()
+              env["RCLONE_CONFIG_GDFAST_TYPE"] = "drive"
+              env["RCLONE_CONFIG_GDFAST_SCOPE"] = "drive"
+              env["RCLONE_CONFIG_GDFAST_ROOT_FOLDER_ID"] = parent_id
+              if RCLONE_PROXY:
+                  env["HTTPS_PROXY"] = RCLONE_PROXY
+                  env["HTTP_PROXY"] = RCLONE_PROXY
+                  env["ALL_PROXY"] = RCLONE_PROXY
+              if auth["mode"] == "oauth":
+                  env["RCLONE_CONFIG_GDFAST_CLIENT_ID"] = auth["client_id"]
+                  env["RCLONE_CONFIG_GDFAST_CLIENT_SECRET"] = auth["client_secret"]
+                  env["RCLONE_CONFIG_GDFAST_TOKEN"] = fresh_rclone_token_json(auth)
+              else:
+                  env["RCLONE_CONFIG_GDFAST_SERVICE_ACCOUNT_FILE"] = auth["sa_file"]
+
+              cmd = [
+                  rclone_bin, "copyto",
+                  local_path, f"GDFAST:{filename.lstrip('/')}",
+                  "--config", os.devnull,
+                  "--drive-upload-cutoff", RCLONE_UPLOAD_CUTOFF,
+                  "--drive-chunk-size", RCLONE_CHUNK_SIZE,
+                  "--buffer-size", RCLONE_BUFFER_SIZE,
+                  "--transfers", "1",
+                  "--tpslimit", "1",
+                  "--tpslimit-burst", "0",
+                  "--low-level-retries", "10",
+                  "--retries", "10",
+                  "--retries-sleep", "15s",
+                  "--no-traverse",
+                  "--stats", "3s",
+                  "--stats-one-line",
+                  "--log-level", "NOTICE",
+              ]
+              if existing_id and overwrite:
+                  cmd.append("--ignore-times")
+              elif not existing_id:
+                  cmd.append("--no-check-dest")
+
+              pct_re = re.compile(r"(\d{1,3})%")
+              spd_re = re.compile(r"([0-9.]+\s*[A-Za-z]+/s)")
+
+              reporter.update(
+                  force=True,
+                  status="uploading",
+                  progress=calc_overall_pct(idx, total, "uploading", 0),
+                  file_path=f"[{idx}/{total}] Uploading {filename} (0%)",
+              )
+
+              proc = subprocess.Popen(
+                  cmd,
+                  env=env,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+                  errors="replace",
+                  bufsize=1,
+              )
+              try:
+                  assert proc.stdout is not None
+                  for raw_line in proc.stdout:
+                      line = raw_line.strip()
+                      if line:
+                          print(line, flush=True)
+                      reporter.check_cancelled()
+                      m_pct = pct_re.search(line)
+                      if m_pct:
+                          pct = int(m_pct.group(1))
+                          m_spd = spd_re.search(line)
+                          spd = f" · {m_spd.group(1)}" if m_spd else ""
+                          reporter.update(
+                              status="uploading",
+                              progress=calc_overall_pct(idx, total, "uploading", pct),
+                              file_path=f"[{idx}/{total}] Uploading {filename} ({pct}%{spd})",
+                          )
+                  ret = proc.wait()
+              except JobCancelled:
+                  proc.terminate()
+                  try:
+                      proc.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                  raise
+
+              if ret != 0:
+                  raise RuntimeError(f"rclone copyto failed (exit {ret})")
+
+          def main():
+              reporter = SupabaseReporter()
+              try:
+                  root_folder_id = os.environ.get("GDRIVE_FOLDER_ID", "").strip()
+                  if not root_folder_id:
+                      raise RuntimeError("gdrive_folder_id is required.")
+
+                  overwrite = os.environ.get("OVERWRITE", "false").lower() == "true"
+                  dl_choice = os.environ.get("DOWNLOADER", "auto").lower()
+                  if dl_choice == "auto":
+                      dl_choice = "aria2c"
+
+                  entries = load_entries(os.environ.get("PIKPAK_JSON", ""))
+                  if not entries:
+                      raise RuntimeError("No downloadable files found in JSON.")
+
+                  reporter.update(
+                      force=True,
+                      status="initializing",
+                      progress=3,
+                      file_path=f"Authenticating Google Drive ({len(entries)} file(s))…",
+                  )
+                  print(
+                      f"Queued {len(entries)} file(s) for Google Drive upload "
+                      f"(downloader={dl_choice}, overwrite={overwrite}, "
+                      f"rclone_proxy={'WARP' if RCLONE_PROXY else 'direct'}).\n",
+                      flush=True,
+                  )
+
+                  with tempfile.TemporaryDirectory(prefix="gd_json_") as tmp_dir:
+                      dl_dir = os.path.join(tmp_dir, "dl")
+                      os.makedirs(dl_dir, exist_ok=True)
+                      auth = get_gdrive_auth(tmp_dir)
+                      print(f"Google Drive authenticated via {auth['mode'].upper()}.\n", flush=True)
+
+                      folder_cache = {}
+                      files_cache = {}
+                      uploaded, skipped, failed = [], [], []
+
+                      for idx, entry in enumerate(entries, 1):
+                          reporter.check_cancelled(force=True)
+                          rel = entry["rel_path"]
+                          name = entry["name"]
+                          url = entry["url"]
+                          expected = entry.get("source_size")
+                          print(f"[{idx}/{len(entries)}] {rel}", flush=True)
+
+                          try:
+                              parent_id = resolve_parent(auth["service"], entry["folders"], root_folder_id, folder_cache)
+                              existing_map = list_folder_files(auth["service"], parent_id, files_cache)
+                              existing_id = existing_map.get(name)
+
+                              if existing_id and not overwrite:
+                                  print("  ↳ Skipped (already exists in Google Drive)", flush=True)
+                                  skipped.append(rel)
+                                  reporter.update(
+                                      force=True,
+                                      status="uploading",
+                                      progress=calc_overall_pct(idx, len(entries), "uploading", 100),
+                                      file_path=f"[{idx}/{len(entries)}] Skipped existing: {name}",
+                                  )
+                                  continue
+
+                              local_path = os.path.join(dl_dir, name)
+                              if os.path.exists(local_path):
+                                  os.remove(local_path)
+
+                              print(f"  ↳ Downloading with {dl_choice}...", flush=True)
+                              run_download_with_progress(dl_choice, url, dl_dir, name, idx, len(entries), reporter)
+
+                              if not os.path.isfile(local_path) or os.path.exists(local_path + ".aria2"):
+                                  raise RuntimeError("completed download file not found")
+
+                              actual_size = os.path.getsize(local_path)
+                              if expected is not None:
+                                  try:
+                                      exp_int = int(expected)
+                                      if exp_int > 0 and actual_size != exp_int:
+                                          raise RuntimeError(f"size mismatch ({actual_size} != {exp_int} bytes)")
+                                  except ValueError:
+                                      pass
+
+                              print(f"  ↳ Downloaded ({actual_size / 1048576:.2f} MB). Uploading to Google Drive...", flush=True)
+                              upload_rclone_with_progress(
+                                  local_path, name, parent_id, auth, overwrite, existing_id,
+                                  idx, len(entries), reporter,
+                              )
+                              existing_map[name] = existing_id or "uploaded"
+                              print("  ↳ Uploaded successfully!", flush=True)
+                              uploaded.append(rel)
+                          except JobCancelled:
+                              raise
+                          except Exception as exc:
+                              print(f"  ↳ FAILED: {exc}", flush=True)
+                              failed.append((rel, str(exc)))
+                          finally:
+                              for leftover in (os.path.join(dl_dir, name), os.path.join(dl_dir, name + ".aria2")):
+                                  if os.path.exists(leftover):
+                                      try:
+                                          os.remove(leftover)
+                                      except OSError:
+                                          pass
+
+                      summary_text = (
+                          f"Done: {len(uploaded)}/{len(entries)} uploaded"
+                          + (f", {len(skipped)} skipped" if skipped else "")
+                          + (f", {len(failed)} failed" if failed else "")
+                      )
+                      summary_lines = [
+                          "## JSON → Google Drive Transfer Summary",
+                          f"- **Uploaded**: {len(uploaded)}/{len(entries)}",
+                          f"- **Skipped (already existed)**: {len(skipped)}",
+                          f"- **Failed**: {len(failed)}",
+                      ]
+                      if failed:
+                          summary_lines.append("\n### Failed Files")
+                          for rel, reason in failed:
+                              summary_lines.append(f"- `{rel}` — {reason}")
+
+                      print("\n" + "\n".join(summary_lines), flush=True)
+                      step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                      if step_summary:
+                          with open(step_summary, "a", encoding="utf-8") as sf:
+                              sf.write("\n".join(summary_lines) + "\n")
+
+                      if failed:
+                          err_summary = f"{summary_text} — first error: {failed[0][0]}: {failed[0][1]}"
+                          reporter.update(
+                              force=True,
+                              status="failed",
+                              file_path=summary_text,
+                              error_message=err_summary[:500],
+                          )
+                          sys.exit(1)
+
+                      reporter.update(
+                          force=True,
+                          status="completed",
+                          progress=100,
+                          file_path=summary_text,
+                          error_message=summary_text,
+                      )
+
+              except JobCancelled as exc:
+                  print(f"\nJob cancelled: {exc}", flush=True)
+                  reporter.update(
+                      force=True,
+                      status="cancelled",
+                      file_path="Cancelled by user",
+                      error_message="",
+                  )
+                  sys.exit(0)
+              except Exception as exc:
+                  print(f"\nFatal error: {exc}", flush=True)
+                  reporter.update(
+                      force=True,
+                      status="failed",
+                      error_message=str(exc)[:500],
+                  )
+                  sys.exit(1)
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python "$RUNNER_TEMP/json_to_gdrive.py"
